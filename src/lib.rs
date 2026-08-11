@@ -1,12 +1,17 @@
-//! Phoenix TUI: terminal trading client for Phoenix perpetuals.
+//! Native, read-only terminal client for Aftermath Perpetuals V2.
 
+pub mod account;
 pub mod app;
-pub mod tui;
+pub mod bigint;
+pub mod candle;
+pub mod client;
+pub mod config;
+pub mod error;
+pub mod market;
+pub mod orderbook;
+pub mod state;
+pub mod tls;
+pub mod ui;
+pub mod ws;
 
 pub use app::run;
-
-/// Backwards-compatible module name for older callers. New code should use
-/// [`tui`], which matches the on-disk layout.
-pub mod spline {
-    pub use crate::tui::*;
-}

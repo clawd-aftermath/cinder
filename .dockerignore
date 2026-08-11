@@ -3,7 +3,6 @@ target/
 *.md
 .env
 .env.*
-phoenix.json
 id.json
 *.key
 *.pem

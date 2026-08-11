@@ -1,17 +1,17 @@
 [package]
-authors      = ["Cosmic Markets"]
-categories   = ["command-line-utilities", "finance", "cryptography::cryptocurrencies"]
-description  = "Rust terminal UI for Phoenix perpetuals on Solana"
-edition      = "2024"
-homepage     = "https://cinder.trading"
-keywords     = ["defi", "phoenix", "trading", "tui", "perpetuals"]
-license      = "MIT"
-name         = "cosmic-cinder"
-publish      = true
-readme       = "docs/README.md"
-repository   = "https://github.com/cosmic-markets/cinder"
+authors = ["Aftermath Finance"]
+categories = ["command-line-utilities", "finance", "cryptography::cryptocurrencies"]
+description = "Read-only terminal client for Aftermath Perpetuals V2"
+edition = "2024"
+homepage = "https://v2-preview.aftermath.finance"
+keywords = ["aftermath", "defi", "sui", "tui", "perpetuals"]
+license = "MIT"
+name = "aftermath-cinder"
+publish = false
+readme = "docs/README.md"
+repository = "https://github.com/clawd-aftermath/cinder"
 rust-version = "1.96"
-version      = "0.1.22"
+version = "0.2.0"
 
 [lib]
 name = "cinder"
@@ -22,59 +22,29 @@ name = "cinder"
 path = "src/main.rs"
 
 [dependencies]
-arboard                 = { version = "3.6.1", default-features = false }
-bs58                    = "0.5"
-chrono                  = { version = "0.4", features = ["serde"] }
-crossterm               = { version = "0.29.0", features = ["event-stream"] }
-dotenvy                 = "0.15.7"
-futures-util            = "0.3"
-phoenix-eternal-types   = { version = "0.1.4", package = "cosmic-phoenix-eternal-types" }
-# Full off-chain SDK bundle (default features: api, ws, sdk, tx-builder).
-# Facade modules: phoenix_rise::{accounts, api, core, ix, math, types}.
-phoenix-rise            = { version = "=0.3.4", features = ["api", "ws", "sdk", "tx-builder"] }
-ratatui                 = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-rustls                  = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
-serde_json              = "1.0"
-solana-account-decoder-client-types = "~3.1"
-solana-commitment-config            = "~3.1"
-solana-hash             = "~3.1"
-solana-instruction      = { version = "~3.0", default-features = false, features = ["std"] }
-solana-keypair          = "~3.1"
-solana-message          = "~3.1"
-solana-pubkey           = { version = "~3.0", features = ["borsh", "curve25519", "serde"] }
-solana-pubsub-client    = "~3.1"
-solana-rpc-client       = "~3.1"
-solana-rpc-client-api   = "~3.1"
-solana-signature        = "~3.2"
-solana-signer           = "~3.0"
-solana-transaction      = "~3.1"
-solana-transaction-status-client-types = "~3.1"
-tokio                   = { version = "1.44", features = [
-    "sync",
-    "rt-multi-thread",
-    "macros",
-    "time",
-    "test-util",
-    "net",
-    "signal",
-] }
-tracing                 = { version = "0.1", features = ["log"] }
-tracing-subscriber      = { version = "0.3", features = ["env-filter"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
+webpki-roots = "1"
 
 [profile.release]
-# Size-focused defaults for production binaries.
 codegen-units = 1
-debug         = 0
-lto           = "thin"
-opt-level     = "s"
-panic         = "abort"
-strip         = true
+debug = 0
+lto = "thin"
+opt-level = "s"
+strip = true
 
 [profile.release-size]
-# Optional "smallest binary" profile (slower build/runtime than release).
 codegen-units = 1
-inherits      = "release"
-lto           = "fat"
-opt-level     = "z"
-panic         = "abort"
-strip         = true
+inherits = "release"
+lto = "fat"
+opt-level = "z"
+strip = true

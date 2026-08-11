@@ -1,0 +1,1 @@
+{"orderbooks":[{"orderbook":{"asks":[{"size":0.00015,"price":63942.1514},{"size":0.00002594,"price":64288.877}],"bids":[{"size":0.00015,"price":63904.7941},{"size":0.000026087,"price":63740.2738}],"asksTotalSize":0.00017594,"bidsTotalSize":0.000176087,"bestBidPrice":63904.7941,"bestAskPrice":63942.1514,"midPrice":63923.47275,"nonce":"307309197n"},"marketId":"0xbtc"}]}

@@ -1,381 +1,426 @@
-//! Wire HTTP, WebSocket, and the TUI.
-
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
-use phoenix_rise::api::{
-    PhoenixClient, PhoenixClientEvent, PhoenixClientSubscriptionHandle, PhoenixHttpClient,
-    PhoenixSubscription, SubscriptionKey,
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures_util::StreamExt;
+use tokio::{sync::mpsc, task::JoinHandle};
+
+use crate::{
+    account::Account,
+    bigint::WireBigInt,
+    client::NativeClient,
+    config::Config,
+    error::Error,
+    state::{AppState, MarketSummary},
+    ui,
+    ws::{StreamEvent, StreamEventKind, stream_market},
 };
-use phoenix_rise::types::exchange::ExchangeMarketConfig;
-use phoenix_rise::types::market::{MarketStatsUpdate, MarketStatus};
-use tracing::warn;
 
-pub use crate::tui::MarketInfo;
-use crate::tui::math::pct_change_24h;
-use crate::tui::{
-    MarketListUpdate, MarketStatUpdate, SplineConfig, build_spline_config, compute_price_decimals,
-    establish_rpc_with_fallback, restore_terminal, setup_terminal, spawn_splash,
-    spawn_spline_poller,
-};
-
-const MARKETS_POLL_INTERVAL: Duration = Duration::from_secs(60);
-
-struct MarketSnapshot {
-    price: f64,
-    volume_24h: f64,
-    open_interest_usd: f64,
-    change_24h: f64,
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env()?;
+    let wallet_address = config.wallet_address().map(str::to_owned);
+    let client = NativeClient::new(config)?;
+    let markets = client.discover_mainnet_usdc_markets().await?;
+    if markets.is_empty() {
+        return Err(Error::Config("no mainnet USDC markets were returned".to_owned()).into());
+    }
+    let mut state = AppState::new(markets);
+    state.configure_wallet(wallet_address);
+    initialize_account_state(&client, &mut state).await;
+    let mut terminal = ratatui::init();
+    let result = run_loop(&mut terminal, client, &mut state).await;
+    ratatui::restore();
+    result.map_err(Into::into)
 }
 
-fn compute_change(update: &MarketStatsUpdate) -> f64 {
-    pct_change_24h(update.mark_price, update.prev_day_mark_price)
-}
+async fn run_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: NativeClient,
+    state: &mut AppState,
+) -> Result<(), Error> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut account_task: Option<AccountRefreshTask> = None;
+    let (summary_tx, mut summary_rx) = mpsc::unbounded_channel();
+    state.begin_stream();
+    let mut stream_task = spawn_selected_stream(&client, state, &tx);
+    let mut summary_task = spawn_selected_summary(&client, state, &summary_tx);
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut account_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let mut terminate = Box::pin(termination_signal());
+    terminal.draw(|frame| ui::draw(frame, state))?;
 
-fn spawn_stat_forwarder(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<PhoenixClientEvent>,
-    tx: tokio::sync::mpsc::Sender<MarketStatUpdate>,
-) {
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if let PhoenixClientEvent::MarketUpdate { update, .. } = event {
-                match tx.try_send(update) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        // Consumer behind: drop updates instead of blocking
-                        // Phoenix recv loops indefinitely.
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                terminal.draw(|frame| ui::draw(frame, state))?;
+            }
+            event = events.next() => {
+                let Some(Ok(Event::Key(key))) = event else { continue };
+                if key.kind != KeyEventKind::Press { continue; }
+                if is_exit_key(&key) { break; }
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') if state.move_selection(1) => {
+                        stream_task.abort();
+                        summary_task.abort();
+                        state.begin_stream();
+                        stream_task = spawn_selected_stream(&client, state, &tx);
+                        summary_task = spawn_selected_summary(&client, state, &summary_tx);
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    KeyCode::Up | KeyCode::Char('k') if state.move_selection(-1) => {
+                        stream_task.abort();
+                        summary_task.abort();
+                        state.begin_stream();
+                        stream_task = spawn_selected_stream(&client, state, &tx);
+                        summary_task = spawn_selected_summary(&client, state, &summary_tx);
+                    }
+                    KeyCode::Char('a') if state.cycle_account() => {
+                        if let Some(task) = account_task.take() {
+                            task.handle.abort();
+                        }
+                        account_task = spawn_account_refresh(&client, state);
+                    }
+                    _ => {}
                 }
             }
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                apply_stream_event(state, event);
+            }
+            _ = account_tick.tick(), if account_task.is_none() => {
+                account_task = spawn_account_refresh(&client, state);
+            }
+            result = wait_for_account_refresh(&mut account_task), if account_task.is_some() => {
+                account_task = None;
+                match result {
+                    Ok(event) => {
+                        state.apply_account_refresh(event.epoch, &event.account_id, event.result);
+                    }
+                    Err(error) => state.set_account_error(format!("account refresh task failed: {error}")),
+                }
+            }
+            event = summary_rx.recv() => {
+                let Some(event) = event else { break };
+                apply_summary_event(state, event);
+            }
+            result = &mut stream_task => {
+                let detail = match result {
+                    Ok(()) => "market stream stopped unexpectedly".to_owned(),
+                    Err(error) => format!("market stream task failed: {error}"),
+                };
+                return Err(Error::Config(detail));
+            }
+            result = &mut summary_task => {
+                let detail = match result {
+                    Ok(()) => "market summary task stopped unexpectedly".to_owned(),
+                    Err(error) => format!("market summary task failed: {error}"),
+                };
+                return Err(Error::Config(detail));
+            }
+            _ = &mut ctrl_c => break,
+            _ = &mut terminate => break,
+        }
+    }
+    stream_task.abort();
+    summary_task.abort();
+    if let Some(task) = account_task {
+        task.handle.abort();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn termination_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let _ = terminate.recv().await;
+}
+
+#[cfg(not(unix))]
+async fn termination_signal() {
+    std::future::pending::<()>().await;
+}
+
+#[derive(Debug)]
+struct AccountRefreshEvent {
+    epoch: u64,
+    account_id: WireBigInt,
+    result: Result<Account, String>,
+}
+
+#[derive(Debug)]
+struct AccountRefreshTask {
+    handle: JoinHandle<AccountRefreshEvent>,
+}
+
+#[derive(Debug)]
+struct SummaryRefreshEvent {
+    epoch: u64,
+    result: Result<MarketSummary, String>,
+}
+
+async fn initialize_account_state(client: &NativeClient, state: &mut AppState) {
+    let Some(wallet_address) = state.wallet_address.clone() else {
+        return;
+    };
+    let account_caps = match client.owned_mainnet_usdc_accounts(&wallet_address).await {
+        Ok(account_caps) => account_caps,
+        Err(error) => {
+            state.set_account_error(format!("account lookup: {error}"));
+            return;
+        }
+    };
+    state.set_account_caps(account_caps);
+    if state.account_caps.is_empty() {
+        state.set_account_error("no mainnet USDC accounts found");
+        return;
+    }
+    let Some((epoch, account_id)) = state.begin_account_refresh() else {
+        return;
+    };
+    let result = fetch_account(client, &account_id).await;
+    state.apply_account_refresh(epoch, &account_id, result);
+}
+
+fn spawn_account_refresh(
+    client: &NativeClient,
+    state: &mut AppState,
+) -> Option<AccountRefreshTask> {
+    let (epoch, account_id) = state.begin_account_refresh()?;
+    let client = client.clone();
+    let handle = tokio::spawn(async move {
+        let result = fetch_account(&client, &account_id).await;
+        AccountRefreshEvent {
+            epoch,
+            account_id,
+            result,
         }
     });
+    Some(AccountRefreshTask { handle })
 }
 
-/// Subscribe to market stats for a set of symbols. Waits up to `timeout` for an
-/// initial snapshot per symbol, then spawns persistent forwarder tasks that
-/// pipe all subsequent updates into `stat_tx`.
-///
-/// Returns collected snapshots and the subscription handles (must be kept
-/// alive).
-async fn subscribe_market_stats(
-    ws: &PhoenixClient,
-    symbols: &[String],
-    stat_tx: &tokio::sync::mpsc::Sender<MarketStatUpdate>,
-    timeout: Duration,
-) -> (
-    HashMap<String, MarketSnapshot>,
-    Vec<PhoenixClientSubscriptionHandle>,
-) {
-    let mut handles = Vec::new();
-    let mut initial_rxs = Vec::new();
+async fn wait_for_account_refresh(
+    task: &mut Option<AccountRefreshTask>,
+) -> Result<AccountRefreshEvent, tokio::task::JoinError> {
+    let task = task.as_mut().expect("account task branch is guarded");
+    (&mut task.handle).await
+}
 
-    for sym in symbols {
-        match ws
-            .subscribe(PhoenixSubscription::Key(SubscriptionKey::market(
-                sym.clone(),
-            )))
-            .await
-        {
-            Ok((rx, handle)) => {
-                initial_rxs.push((sym.clone(), rx));
-                handles.push(handle);
-            }
-            Err(e) => {
-                warn!(symbol = %sym, error = %e, "stats subscribe failed");
+async fn fetch_account(client: &NativeClient, account_id: &WireBigInt) -> Result<Account, String> {
+    let accounts = client
+        .account_positions(std::slice::from_ref(account_id))
+        .await
+        .map_err(|error| format!("account refresh: {error}"))?;
+    accounts
+        .into_iter()
+        .find(|account| account.account_id == *account_id)
+        .ok_or_else(|| format!("account {} was omitted from response", account_id.digits()))
+}
+
+fn spawn_selected_stream(
+    client: &NativeClient,
+    state: &AppState,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> JoinHandle<()> {
+    let client = client.clone();
+    let market_id = state
+        .selected_market_id()
+        .expect("market list is checked before entering the TUI")
+        .to_owned();
+    let tx = tx.clone();
+    let epoch = state.stream_epoch();
+    tokio::spawn(async move { stream_market(client, market_id, epoch, tx).await })
+}
+
+fn spawn_selected_summary(
+    client: &NativeClient,
+    state: &AppState,
+    tx: &mpsc::UnboundedSender<SummaryRefreshEvent>,
+) -> JoinHandle<()> {
+    let client = client.clone();
+    let market_id = state
+        .selected_market_id()
+        .expect("market list is checked before entering the TUI")
+        .to_owned();
+    let epoch = state.stream_epoch();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let result = client
+                .market_summary(&market_id)
+                .await
+                .map_err(|error| format!("market summary refresh: {error}"));
+            if tx.send(SummaryRefreshEvent { epoch, result }).is_err() {
+                return;
             }
         }
-    }
-
-    let mut snapshots = HashMap::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut remaining_rxs = Vec::new();
-
-    for (sym, mut rx) in initial_rxs {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !left.is_zero()
-            && let Ok(Some(PhoenixClientEvent::MarketUpdate { update, .. })) =
-                tokio::time::timeout(left, rx.recv()).await
-        {
-            snapshots.insert(
-                sym.clone(),
-                MarketSnapshot {
-                    price: update.mark_price,
-                    volume_24h: update.day_volume_usd,
-                    open_interest_usd: update.open_interest * update.mark_price,
-                    change_24h: compute_change(&update),
-                },
-            );
-            // Also forward the captured update into the runtime channel so
-            // the TUI's per-symbol stats cache is hot before the first
-            // frame renders. Without this, the active market's header
-            // briefly shows "Waiting for market data…" until Phoenix's
-            // next periodic push (which can be several seconds out).
-            let _ = stat_tx.try_send(update);
-        }
-        remaining_rxs.push((sym, rx));
-    }
-
-    for (_sym, rx) in remaining_rxs {
-        spawn_stat_forwarder(rx, stat_tx.clone());
-    }
-
-    (snapshots, handles)
-}
-
-fn tradable(m: &ExchangeMarketConfig) -> bool {
-    matches!(
-        m.market_status,
-        MarketStatus::Active | MarketStatus::PostOnly
-    )
-}
-
-fn build_market_infos(
-    tradable_markets: &[&ExchangeMarketConfig],
-    snapshots: &HashMap<String, MarketSnapshot>,
-) -> Vec<MarketInfo> {
-    let mut infos: Vec<MarketInfo> = tradable_markets
-        .iter()
-        .map(|m| {
-            let max_leverage = m
-                .leverage_tiers
-                .first()
-                .map(|t| t.max_leverage)
-                .unwrap_or(1.0);
-            let price_decimals = compute_price_decimals(m.tick_size, m.base_lots_decimals);
-            snapshots.get(&m.symbol).map_or(
-                MarketInfo {
-                    symbol: m.symbol.clone(),
-                    price: 0.0,
-                    volume_24h: 0.0,
-                    open_interest_usd: 0.0,
-                    max_leverage,
-                    change_24h: 0.0,
-                    price_decimals,
-                    isolated_only: m.isolated_only,
-                    price_flash: None,
-                },
-                |snap| MarketInfo {
-                    symbol: m.symbol.clone(),
-                    price: snap.price,
-                    volume_24h: snap.volume_24h,
-                    open_interest_usd: snap.open_interest_usd,
-                    max_leverage,
-                    change_24h: snap.change_24h,
-                    price_decimals,
-                    isolated_only: m.isolated_only,
-                    price_flash: None,
-                },
-            )
-        })
-        .collect();
-
-    infos.sort_by(|a, b| {
-        b.volume_24h
-            .partial_cmp(&a.volume_24h)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    infos
-}
-
-fn build_spline_configs(
-    tradable_markets: &[&ExchangeMarketConfig],
-) -> HashMap<String, SplineConfig> {
-    let mut out = HashMap::new();
-    for m in tradable_markets {
-        match build_spline_config(m) {
-            Ok(cfg) => {
-                out.insert(m.symbol.clone(), cfg);
-            }
-            Err(e) => warn!(symbol = %m.symbol, error = %e, "failed to build spline config"),
-        }
-    }
-    out
-}
-
-struct LoadedSetup {
-    http: Arc<PhoenixHttpClient>,
-    ws: Arc<PhoenixClient>,
-    market_infos: Vec<MarketInfo>,
-    spline_configs: HashMap<String, SplineConfig>,
-    symbols: Vec<String>,
-    stat_tx: tokio::sync::mpsc::Sender<MarketStatUpdate>,
-    stat_rx: tokio::sync::mpsc::Receiver<MarketStatUpdate>,
-    // Dropping these unsubscribes the per-market stats streams. Must outlive
-    // `run()` — otherwise the order-book header is stuck on "Waiting for
-    // market data…" because no stat updates ever flow.
-    stat_handles: Vec<PhoenixClientSubscriptionHandle>,
-}
-
-async fn load_setup() -> Result<LoadedSetup, Box<dyn std::error::Error>> {
-    establish_rpc_with_fallback().await;
-
-    let http = Arc::new(PhoenixHttpClient::new_from_env()?);
-    let ws = Arc::new(PhoenixClient::new_from_env().await?);
-
-    let markets = http.markets().get_markets().await?;
-    let tradable_markets: Vec<_> = markets.iter().filter(|m| tradable(m)).collect();
-    let symbols: Vec<String> = tradable_markets.iter().map(|m| m.symbol.clone()).collect();
-
-    // Bounded buffer; 512 × stat payload was unused headroom on typical machines.
-    let (stat_tx, stat_rx) = tokio::sync::mpsc::channel::<MarketStatUpdate>(128);
-    let (snapshots, stat_handles) =
-        subscribe_market_stats(&ws, &symbols, &stat_tx, Duration::from_secs(3)).await;
-
-    let market_infos = build_market_infos(&tradable_markets, &snapshots);
-    let spline_configs = build_spline_configs(&tradable_markets);
-
-    Ok(LoadedSetup {
-        http,
-        ws,
-        market_infos,
-        spline_configs,
-        symbols,
-        stat_tx,
-        stat_rx,
-        stat_handles,
     })
 }
 
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // Kick off the auto priority-fee refresh task; runs in the background for
-    // the lifetime of the process and seeds the dynamic CU-price default.
-    crate::tui::spawn_auto_priority_fee_refresh();
-
-    // Bring up the alt-screen terminal up-front so the splash can paint over
-    // the otherwise blank startup window.
-    let terminal = setup_terminal()?;
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let splash = spawn_splash(terminal, stop_rx);
-
-    let setup_result = load_setup().await;
-
-    // Stop the splash and reclaim the terminal regardless of outcome.
-    let _ = stop_tx.send(());
-    let mut terminal = match splash.await {
-        Ok(t) => t,
-        Err(e) => {
-            crate::tui::cleanup_terminal();
-            return Err(e.into());
+fn apply_summary_event(state: &mut AppState, event: SummaryRefreshEvent) {
+    if event.epoch != state.stream_epoch() {
+        return;
+    }
+    match event.result {
+        Ok(summary) => {
+            state.apply_market_summary(&summary.market_id, summary.price, summary.stats);
         }
+        Err(error) => state.last_error = Some(error),
+    }
+}
+
+fn apply_stream_event(state: &mut AppState, event: StreamEvent) {
+    if event.epoch != state.stream_epoch() {
+        return;
+    }
+    match event.kind {
+        StreamEventKind::Status(status) => state.status = status,
+        StreamEventKind::Snapshot(snapshot)
+            if Some(snapshot.market_id.as_str()) == state.selected_market_id() =>
+        {
+            state.replace_snapshot(*snapshot);
+        }
+        StreamEventKind::Market(market) => {
+            if let Some(entry) = state
+                .markets
+                .iter_mut()
+                .find(|entry| entry.market.object_id == market.object_id)
+            {
+                entry.market = *market;
+            }
+        }
+        StreamEventKind::Oracle(update) => state.apply_oracle(update),
+        StreamEventKind::Candle(update) => state.apply_candle(update),
+        StreamEventKind::Orderbook(update) => {
+            state.apply_orderbook(update);
+        }
+        StreamEventKind::Error(error) => state.last_error = Some(error),
+        StreamEventKind::Snapshot(_) => {}
+    }
+}
+
+fn is_exit_key(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use crate::{
+        bigint::WireBigInt,
+        market::{MarketPrice, MarketStats, MarketsResponse, OracleUpdate},
+        orderbook::OrderBook,
+        state::{ConnectionStatus, MarketSnapshot},
     };
 
-    let LoadedSetup {
-        http,
-        ws,
-        market_infos,
-        spline_configs,
-        symbols,
-        stat_tx,
-        stat_rx,
-        stat_handles: _stat_handles,
-    } = match setup_result {
-        Ok(s) => s,
-        Err(e) => {
-            restore_terminal(&mut terminal);
-            return Err(e);
-        }
-    };
+    use super::*;
 
-    let (market_tx, market_rx) = tokio::sync::mpsc::channel::<MarketListUpdate>(16);
-
-    let tui_task = spawn_spline_poller(
-        terminal,
-        &ws,
-        market_infos,
-        spline_configs,
-        market_rx,
-        stat_rx,
-        Arc::clone(&http),
-    )
-    .await?;
-
-    let ws_poll = Arc::clone(&ws);
-    let stat_tx_poll = stat_tx.clone();
-    tokio::spawn(async move {
-        let mut known: HashSet<String> = symbols.into_iter().collect();
-        let mut _poll_handles: Vec<PhoenixClientSubscriptionHandle> = Vec::new();
-        let mut interval = tokio::time::interval(MARKETS_POLL_INTERVAL);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let list = match http.markets().get_markets().await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(error = %e, "poll markets().get_markets failed");
-                    continue;
-                }
-            };
-            let tradable: Vec<_> = list.iter().filter(|m| tradable(m)).collect();
-            let mut new_markets = Vec::new();
-            let mut new_configs = HashMap::new();
-            let mut new_symbols = Vec::new();
-
-            for m in &tradable {
-                if known.contains(&m.symbol) {
-                    continue;
-                }
-                known.insert(m.symbol.clone());
-                new_symbols.push(m.symbol.clone());
-
-                let max_leverage = m
-                    .leverage_tiers
-                    .first()
-                    .map(|t| t.max_leverage)
-                    .unwrap_or(1.0);
-                new_markets.push(MarketInfo {
-                    symbol: m.symbol.clone(),
-                    price: 0.0,
-                    volume_24h: 0.0,
-                    open_interest_usd: 0.0,
-                    max_leverage,
-                    change_24h: 0.0,
-                    price_decimals: compute_price_decimals(m.tick_size, m.base_lots_decimals),
-                    isolated_only: m.isolated_only,
-                    price_flash: None,
-                });
-
-                if let Ok(cfg) = build_spline_config(m) {
-                    new_configs.insert(m.symbol.clone(), cfg);
-                }
-            }
-
-            if !new_symbols.is_empty() {
-                let (_, new_handles) = subscribe_market_stats(
-                    &ws_poll,
-                    &new_symbols,
-                    &stat_tx_poll,
-                    Duration::from_secs(5),
-                )
-                .await;
-                _poll_handles.extend(new_handles);
-
-                if market_tx
-                    .send(MarketListUpdate {
-                        markets: new_markets,
-                        configs: new_configs,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
-    });
-
-    tokio::select! {
-        sig = tokio::signal::ctrl_c() => {
-            sig?;
-        }
-        res = tui_task => {
-            if let Err(e) = res {
-                warn!(error = %e, "tui task ended with join error");
-            }
+    fn snapshot(market_id: &str, price: f64) -> MarketSnapshot {
+        MarketSnapshot {
+            market_id: market_id.to_owned(),
+            price: MarketPrice {
+                market_id: market_id.to_owned(),
+                base_price: price,
+                collateral_price: 1.0,
+                mid_price: Some(price),
+                mark_price: price,
+            },
+            stats: Some(MarketStats {
+                volume_usd: 0.0,
+                volume_base_asset_amount: 0.0,
+                price_change: 0.0,
+                price_change_percentage: 0.0,
+                base_price: price,
+                collateral_price: 1.0,
+                mid_price: Some(price),
+                mark_price: price,
+            }),
+            orderbook: OrderBook {
+                asks: Vec::new(),
+                bids: Vec::new(),
+                asks_total_size: 0.0,
+                bids_total_size: 0.0,
+                best_bid_price: None,
+                best_ask_price: None,
+                mid_price: None,
+                nonce: WireBigInt::from_str("1n").unwrap(),
+            },
+            candles: Vec::new(),
         }
     }
-    crate::tui::cleanup_terminal();
-    Ok(())
+
+    #[test]
+    fn control_c_is_an_exit_key_in_raw_mode() {
+        assert!(is_exit_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!is_exit_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
+    fn stale_epoch_rejects_status_error_and_data() {
+        let markets: MarketsResponse =
+            serde_json::from_str(include_str!("../tests/fixtures/markets.json")).unwrap();
+        let market_id = markets.market_datas[0].market.object_id.clone();
+        let mut state = AppState::new(markets.market_datas);
+        let old_epoch = state.begin_stream();
+        let current_epoch = state.begin_stream();
+
+        apply_stream_event(
+            &mut state,
+            StreamEvent {
+                epoch: current_epoch,
+                kind: StreamEventKind::Snapshot(Box::new(snapshot(&market_id, 100.0))),
+            },
+        );
+        apply_stream_event(
+            &mut state,
+            StreamEvent {
+                epoch: current_epoch,
+                kind: StreamEventKind::Status(ConnectionStatus::Connected),
+            },
+        );
+        for kind in [
+            StreamEventKind::Status(ConnectionStatus::Reconnecting { attempt: 9 }),
+            StreamEventKind::Error("stale error".to_owned()),
+            StreamEventKind::Oracle(OracleUpdate {
+                market_id: market_id.clone(),
+                base_price: 999.0,
+                collateral_price: 1.0,
+            }),
+        ] {
+            apply_stream_event(
+                &mut state,
+                StreamEvent {
+                    epoch: old_epoch,
+                    kind,
+                },
+            );
+        }
+
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.snapshot.as_ref().unwrap().price.base_price, 100.0);
+    }
 }
